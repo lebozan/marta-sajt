@@ -42,6 +42,8 @@ Express server with session-based auth via a `sid` cookie (anonymous sessions, n
 
 **Email notifications:** `POST /api/wishlist/inquiry` emails the shop owner via the Resend REST API (plain `fetch`, no SDK). Helpers live in the "Email notifications" section of `server.js`: `sendMail()` posts to `api.resend.com/emails`, `inquiryEmailHtml()` renders a table-layout HTML mail with the contact, message, and item snapshot. Sending is off unless both `RESEND_API_KEY` and `NOTIFY_EMAIL` are set, and is fire-and-forget — a mail failure is logged but never fails the inquiry. `Reply-To` is set to the customer's contact when it looks like an email address.
 
+**3D models:** admins generate a GLB from 1-4 of a product's saved images through the Meshy REST API (plain `fetch`, off unless `MESHY_API_KEY` is set). `POST /api/products/:id/model` claims a `ModelJob` row and submits; `scheduleModelSync()` polls in the background while any job is `pending` (and once at startup) and copies the result to Cloudinary, since Meshy URLs expire. `GET` returns the job, `PATCH { published }` copies the draft `modelUrl` onto the product or clears it. A `failed` job that still has a `taskId` was already paid for: `POST { resume: true }` retries it without a new submission. All of these routes are admin-only. On the frontend, `loadModelViewer()` / `createModelViewer()` in `store.js` load Google's `<model-viewer>` from its CDN on demand; `product.html` shows a "View in 3D" button when `modelUrl` is set.
+
 **SEO:**
 - Static pages (`index`, `dresses`, `miraz`) have hardcoded meta description + Open Graph + Twitter tags + `<link rel="canonical">`. Base URL is `SITE_URL` (defaults to the Railway URL).
 - `cart.html` / `wishlist.html` carry `<meta name="robots" content="noindex, follow">`; `admin.html` is `noindex, nofollow`.
@@ -53,6 +55,7 @@ Schema at `prisma/schema.prisma`. After any schema change, run `npm run db:push`
 
 Models and notable fields:
 - **Product** — `name`, `description`, `price`, `image` (primary), `images[]`, `colors[]` (colour *names* from the shared palette; may be empty), `sizes[]` (size labels; may be empty), `type` (`dress`|`miraz`|`accessories`, validated against `PRODUCT_TYPES` in `server.js`), `active` (soft hide), `createdAt`, `updatedAt`
+- **ModelJob** — one per product (cascade delete): latest 3D generation, `endpoint`, `taskId`, `status` (`pending`|`ready`|`failed`), `progress`, `modelUrl` (draft), `error`. The published model is `Product.modelUrl`
 - **CartItem** — denormalised snapshot of product data at add-time (`name`, `price`, `image`); unique on `(sessionId, productId, color, size)`
 - **WishlistItem** — same denormalised shape as CartItem, no quantity
 - **CarouselSlide** — `image`, `eyebrow`, `heading`, `ctaLabel`, `ctaLink`, `position` (sort order), `active` (soft hide)
@@ -93,6 +96,7 @@ ENABLE_PAYMENTS                 # Set to "true" to show cart and enable checkout
 ADMIN_PASSWORD                  # Shared password for the admin panel; if unset, admin routes return 503
 SITE_URL                        # Canonical base URL for SEO tags/sitemap (defaults to the Railway URL)
 RESEND_API_KEY                  # Resend API key; with NOTIFY_EMAIL, enables wishlist inquiry emails
+MESHY_API_KEY                   # Meshy API key; enables 3D model generation in the admin panel
 NOTIFY_EMAIL                    # Shop inbox that receives inquiry notifications
 NOTIFY_FROM                     # Sender address, must be a Resend-verified domain (defaults to onboarding@resend.dev)
 ```

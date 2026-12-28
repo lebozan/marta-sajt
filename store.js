@@ -17,6 +17,31 @@ function cloudinarySrcset(url, widths) {
   return widths.map(w => `${cloudinaryUrl(url, w)} ${w}w`).join(', ');
 }
 
+// Google's <model-viewer> element, fetched only when a 3D model is actually
+// shown (it is about 1 MB). Resolves once the element is usable.
+let modelViewerPromise = null;
+function loadModelViewer() {
+  modelViewerPromise = modelViewerPromise || new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.type = 'module';
+    s.src  = 'https://ajax.googleapis.com/ajax/libs/model-viewer/4.0.0/model-viewer.min.js';
+    s.onload  = resolve;
+    s.onerror = () => { modelViewerPromise = null; s.remove(); reject(new Error('3D viewer failed to load')); };
+    document.head.appendChild(s);
+  });
+  return modelViewerPromise;
+}
+
+function createModelViewer(url, alt) {
+  const el = document.createElement('model-viewer');
+  el.setAttribute('src', url);
+  el.setAttribute('alt', alt);
+  for (const a of ['camera-controls', 'auto-rotate']) el.setAttribute(a, '');
+  el.setAttribute('touch-action', 'pan-y'); // vertical swipes still scroll the page
+  el.setAttribute('shadow-intensity', '0.6');
+  return el;
+}
+
 // Prices show only once they are set. A product at 0 is one whose price has
 // not been decided yet — the seeded drafts are all 0 — and rendering "€0.00"
 // would read as free. Returns '' so callers can drop the element entirely.

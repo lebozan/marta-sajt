@@ -18,8 +18,24 @@ model Product {
   sizes       String[]
   type        String   @default("dress")
   active      Boolean  @default(true)
+  modelUrl    String?
+  modelJob    ModelJob?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+}
+
+// Latest 3D generation for a product. Kept apart from Product so drafts and
+// errors never reach the public product API; publishing copies modelUrl over.
+model ModelJob {
+  productId String   @id
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  endpoint  String
+  taskId    String?
+  status    String
+  progress  Int      @default(0)
+  modelUrl  String?
+  error     String   @default("")
+  startedAt DateTime @default(now())
 }
 
 model CartItem {

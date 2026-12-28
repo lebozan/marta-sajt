@@ -16,6 +16,7 @@ const ADMIN_PASSWORD   = process.env.ADMIN_PASSWORD || '';
 const SITE_URL         = (process.env.SITE_URL || 'https://zirafiona.up.railway.app').replace(/\/$/, '');
 const OG_IMAGE         = 'https://res.cloudinary.com/dkcha41gs/image/upload/v1777981668/marta/ugkc4goltm8lwr2ca2iz.png';
 const RESEND_API_KEY   = process.env.RESEND_API_KEY || '';
+const MESHY_API_KEY    = process.env.MESHY_API_KEY || '';
 const NOTIFY_EMAIL     = process.env.NOTIFY_EMAIL || '';
 const NOTIFY_FROM      = process.env.NOTIFY_FROM || 'ZiraFiona <onboarding@resend.dev>';
 
@@ -254,6 +255,197 @@ app.patch('/api/products/:id', requireAdmin, async (req, res) => {
 app.delete('/api/products/:id', requireAdmin, async (req, res) => {
   await prisma.product.delete({ where: { id: req.params.id } });
   res.json({ ok: true });
+});
+
+// ── 3D models ──
+// Turns product photos into a GLB through the Meshy REST API. Generation takes
+// minutes, so a ModelJob row tracks the task and a background loop polls it;
+// the row outlives restarts and the loop only runs while something is pending.
+// Results are copied to Cloudinary because Meshy's download URLs expire.
+//
+// A failed job that still has a taskId was generated (and paid for) but not
+// saved, so it can be resumed without spending credits again.
+
+const MESHY_BASE          = 'https://api.meshy.ai/openapi/v1';
+// GLB only, colour texture only, at 2k: the file is downloaded by shoppers.
+const MODEL_OPTIONS       = {
+  should_texture: true, enable_pbr: false, texture_resolution: '2k', target_formats: ['glb'],
+};
+const MODEL_MAX_IMAGES    = 4;
+const MODEL_POLL_MS       = 10_000;
+const MODEL_TIMEOUT_MS    = 2 * 60 * 60 * 1000;
+const MODEL_SUBMIT_MS     = 60_000;
+
+async function meshy(pathname, body) {
+  const r = await fetch(`${MESHY_BASE}${pathname}`, {
+    method:  body ? 'POST' : 'GET',
+    headers: { Authorization: `Bearer ${MESHY_API_KEY}`, ...(body && { 'Content-Type': 'application/json' }) },
+    body:    body && JSON.stringify(body),
+    signal:  AbortSignal.timeout(MODEL_SUBMIT_MS),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const err = new Error(`Meshy responded ${r.status}: ${String(data.message || 'no details').slice(0, 300)}`);
+    err.status = r.status;
+    throw err;
+  }
+  return data;
+}
+
+// Meshy fetches the photos itself; ask Cloudinary for a JPEG whatever the
+// original format was.
+const modelSourceUrl = url => url.includes('res.cloudinary.com/') && url.includes('/upload/')
+  ? url.replace('/upload/', '/upload/f_jpg,q_90,w_2048,c_limit/')
+  : url;
+
+async function storeModel(job, sourceUrl) {
+  const r = await fetch(sourceUrl, { signal: AbortSignal.timeout(120_000) });
+  if (!r.ok) throw new Error(`Model download responded ${r.status}`);
+  const buffer = Buffer.from(await r.arrayBuffer());
+  const result = await new Promise((resolve, reject) => {
+    cloudinary.uploader.upload_stream(
+      { folder: 'marta/models', resource_type: 'raw', public_id: `${job.productId}-${job.taskId}.glb` },
+      (error, res) => error ? reject(new Error(error.message || 'Cloudinary upload failed')) : resolve(res)
+    ).end(buffer);
+  });
+  return result.secure_url;
+}
+
+async function syncModelJob(job) {
+  const update = data => prisma.modelJob.updateMany({ where: { productId: job.productId, taskId: job.taskId }, data });
+  const age    = Date.now() - job.startedAt.getTime();
+
+  if (!job.taskId) {
+    // Submission normally fills taskId within MODEL_SUBMIT_MS. Still empty
+    // well after that means the server stopped halfway through.
+    if (age > 2 * MODEL_SUBMIT_MS) {
+      await update({ status: 'failed', error: 'Submission was interrupted. Check your Meshy account before generating again, as it may have been charged.' });
+    }
+    return;
+  }
+
+  let task;
+  try {
+    task = await meshy(`/${job.endpoint}/${encodeURIComponent(job.taskId)}`);
+  } catch (err) {
+    const permanent = [401, 403, 404].includes(err.status);
+    if (permanent || age > MODEL_TIMEOUT_MS) await update({ status: 'failed', error: err.message });
+    else console.error('[3d] poll failed, will retry:', err.message);
+    return;
+  }
+
+  if (task.status === 'SUCCEEDED') {
+    try {
+      if (!task.model_urls?.glb) throw new Error('Meshy returned no GLB file');
+      const modelUrl = await storeModel(job, task.model_urls.glb);
+      await update({ status: 'ready', progress: 100, modelUrl, error: '' });
+    } catch (err) {
+      console.error('[3d] saving model failed:', err.message);
+      await update({ status: 'failed', error: `The model was generated but could not be saved: ${err.message}` });
+    }
+  } else if (task.status === 'FAILED' || task.status === 'CANCELED') {
+    await update({ status: 'failed', taskId: null, error: task.task_error?.message || `Generation ${task.status.toLowerCase()}` });
+  } else if (age > MODEL_TIMEOUT_MS) {
+    await update({ status: 'failed', error: 'Generation is taking unusually long.' });
+  } else {
+    await update({ progress: Math.min(99, Math.max(0, Math.round(task.progress || 0))) });
+  }
+}
+
+let modelTimer = null;
+function scheduleModelSync(delay = MODEL_POLL_MS) {
+  if (!MESHY_API_KEY || modelTimer) return;
+  modelTimer = setTimeout(async () => {
+    let more = true; // on a DB error, keep trying
+    try {
+      for (const job of await prisma.modelJob.findMany({ where: { status: 'pending' } })) await syncModelJob(job);
+      more = await prisma.modelJob.count({ where: { status: 'pending' } }) > 0;
+    } catch (err) {
+      console.error('[3d] sync failed:', err.message);
+    }
+    modelTimer = null;
+    if (more) scheduleModelSync();
+  }, delay);
+}
+
+function modelJobView(job) {
+  if (!job) return null;
+  const { status, progress, modelUrl, error, taskId } = job;
+  return { status, progress, modelUrl, error, resumable: status === 'failed' && !!taskId };
+}
+
+app.get('/api/products/:id/model', requireAdmin, async (req, res) => {
+  const job = await prisma.modelJob.findUnique({ where: { productId: req.params.id } });
+  res.json({ enabled: !!MESHY_API_KEY, job: modelJobView(job) });
+});
+
+// Starts a generation from up to four of the product's saved images, or with
+// `{ resume: true }` retries saving one that was already generated.
+app.post('/api/products/:id/model', requireAdmin, async (req, res) => {
+  if (!MESHY_API_KEY) return res.status(503).json({ error: '3D generation is not configured (set MESHY_API_KEY)' });
+  const productId = req.params.id;
+  const { images, resume } = req.body;
+  const product = await prisma.product.findUnique({ where: { id: productId } });
+  if (!product) return res.status(404).json({ error: 'Not found' });
+
+  if (resume === true) {
+    const { count } = await prisma.modelJob.updateMany({
+      where: { productId, status: 'failed', taskId: { not: null } },
+      data:  { status: 'pending', error: '', startedAt: new Date() },
+    });
+    if (!count) return res.status(409).json({ error: 'Nothing to resume' });
+    scheduleModelSync();
+    return res.status(202).json({ ok: true });
+  }
+
+  const saved = new Set([product.image, ...product.images]);
+  if (!Array.isArray(images) || !images.length || images.length > MODEL_MAX_IMAGES
+      || new Set(images).size !== images.length || !images.every(u => saved.has(u))) {
+    return res.status(400).json({ error: `Pick 1 to ${MODEL_MAX_IMAGES} of the product's saved images` });
+  }
+  if (!images.every(u => /^https?:\/\//i.test(u))) {
+    return res.status(400).json({ error: 'Images must be public http(s) URLs' });
+  }
+
+  // Claim the job before paying for it, so a double click can't submit twice.
+  const endpoint = images.length === 1 ? 'image-to-3d' : 'multi-image-to-3d';
+  const claim    = { endpoint, taskId: null, status: 'pending', progress: 0, error: '', startedAt: new Date() };
+  await prisma.modelJob.createMany({
+    data: [{ productId, endpoint, status: 'new' }], skipDuplicates: true,
+  });
+  const { count } = await prisma.modelJob.updateMany({ where: { productId, status: { not: 'pending' } }, data: claim });
+  if (!count) return res.status(409).json({ error: 'A 3D model is already being generated for this product' });
+
+  const urls = images.map(modelSourceUrl);
+  try {
+    const { result } = await meshy(`/${endpoint}`, {
+      ...(urls.length === 1 ? { image_url: urls[0] } : { image_urls: urls }),
+      ...MODEL_OPTIONS,
+    });
+    if (!nonEmpty(result)) throw new Error('Meshy returned no task id');
+    await prisma.modelJob.update({ where: { productId }, data: { taskId: result } });
+  } catch (err) {
+    console.error('[3d] submission failed:', err.message);
+    const error = err.status ? err.message
+      : `${err.message}. Check your Meshy account before trying again, as the request may have gone through.`;
+    await prisma.modelJob.updateMany({ where: { productId }, data: { status: 'failed', error } });
+    return res.status(502).json({ error });
+  }
+  scheduleModelSync();
+  res.status(202).json({ ok: true });
+});
+
+// Show the generated model on the product page, or take it down.
+app.patch('/api/products/:id/model', requireAdmin, async (req, res) => {
+  const { published } = req.body;
+  if (typeof published !== 'boolean') return res.status(400).json({ error: 'Invalid published flag' });
+  const job = await prisma.modelJob.findUnique({ where: { productId: req.params.id } });
+  if (!job?.modelUrl) return res.status(404).json({ error: 'No 3D model yet' });
+  const product = await prisma.product.update({
+    where: { id: req.params.id },
+    data:  { modelUrl: published ? job.modelUrl : null },
+  });
+  res.json(product);
 });
 
 // ── Cart ──
@@ -736,5 +928,7 @@ app.use((err, req, res, next) => {
   console.error(err);
   res.status(500).json({ error: 'Internal server error' });
 });
+
+scheduleModelSync(0); // pick up generations left pending by a restart
 
 app.listen(PORT, () => console.log(`Listening on port ${PORT}`));
