@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-ZiraFiona is a fashion e-commerce site — a Node.js/Express backend with a vanilla HTML/CSS/JS frontend. No build step, no framework, no TypeScript. Files are served directly by Express.
+ZiraFiona is a fashion e-commerce site — a Node.js/Express backend with a vanilla HTML/CSS/JS frontend. No build step, no framework, no TypeScript. Frontend files live in `public/` and are served directly by Express; nothing outside that folder is reachable. Frontend file names below are relative to `public/`.
 
 ## Commands
 
