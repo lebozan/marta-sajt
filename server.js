@@ -266,10 +266,13 @@ app.delete('/api/products/:id', requireAdmin, async (req, res) => {
 // A failed job that still has a taskId was generated (and paid for) but not
 // saved, so it can be resumed without spending credits again.
 
-const MESHY_BASE          = 'https://api.meshy.ai/openapi/v1';
-// GLB only, colour texture only, at 2k: the file is downloaded by shoppers.
+const MESHY_BASE          = 'https://api.meshy.ai/openapi/v2';
+// Shoppers download the result, so keep it small. Without a remesh Meshy
+// returns around two million faces, tens of MB and over Cloudinary's file limit
+// on the free plan.
 const MODEL_OPTIONS       = {
-  should_texture: true, enable_pbr: false, texture_resolution: '2k', target_formats: ['glb'],
+  ai_model: 'meshy-7.5', texture_model: 'meshy-7', texture_resolution: '2k',
+  should_remesh: true, target_polycount: 50_000, target_formats: ['glb'],
 };
 const MODEL_MAX_IMAGES    = 4;
 const MODEL_POLL_MS       = 10_000;
@@ -326,9 +329,14 @@ async function syncModelJob(job) {
 
   let task;
   try {
-    task = await meshy(`/${job.endpoint}/${encodeURIComponent(job.taskId)}`);
+    task = await meshy(`/tasks/${encodeURIComponent(job.taskId)}`);
   } catch (err) {
-    const permanent = [401, 403, 404].includes(err.status);
+    // Meshy deletes tasks after a few days; past that there is nothing to resume.
+    if (err.status === 404) {
+      await update({ status: 'failed', taskId: null, error: 'Meshy no longer has this model. Generate it again.' });
+      return;
+    }
+    const permanent = [401, 403].includes(err.status);
     if (permanent || age > MODEL_TIMEOUT_MS) await update({ status: 'failed', error: err.message });
     else console.error('[3d] poll failed, will retry:', err.message);
     return;
@@ -336,8 +344,8 @@ async function syncModelJob(job) {
 
   if (task.status === 'SUCCEEDED') {
     try {
-      if (!task.model_urls?.glb) throw new Error('Meshy returned no GLB file');
-      const modelUrl = await storeModel(job, task.model_urls.glb);
+      if (!task.output?.model_urls?.glb) throw new Error('Meshy returned no GLB file');
+      const modelUrl = await storeModel(job, task.output.model_urls.glb);
       await update({ status: 'ready', progress: 100, modelUrl, error: '' });
     } catch (err) {
       console.error('[3d] saving model failed:', err.message);
@@ -379,7 +387,8 @@ app.get('/api/products/:id/model', requireAdmin, async (req, res) => {
   res.json({ enabled: !!MESHY_API_KEY, job: modelJobView(job) });
 });
 
-// Starts a generation from up to four of the product's saved images, or with
+// Starts a generation from up to four of the product's saved images (the first
+// is taken as the front view), or with
 // `{ resume: true }` retries saving one that was already generated.
 app.post('/api/products/:id/model', requireAdmin, async (req, res) => {
   if (!MESHY_API_KEY) return res.status(503).json({ error: '3D generation is not configured (set MESHY_API_KEY)' });
@@ -409,21 +418,21 @@ app.post('/api/products/:id/model', requireAdmin, async (req, res) => {
 
   // Claim the job before paying for it, so a double click can't submit twice.
   const endpoint = images.length === 1 ? 'image-to-3d' : 'multi-image-to-3d';
-  const claim    = { endpoint, taskId: null, status: 'pending', progress: 0, error: '', startedAt: new Date() };
+  const claim    = { taskId: null, status: 'pending', progress: 0, error: '', startedAt: new Date() };
   await prisma.modelJob.createMany({
-    data: [{ productId, endpoint, status: 'new' }], skipDuplicates: true,
+    data: [{ productId, status: 'new' }], skipDuplicates: true,
   });
   const { count } = await prisma.modelJob.updateMany({ where: { productId, status: { not: 'pending' } }, data: claim });
   if (!count) return res.status(409).json({ error: 'A 3D model is already being generated for this product' });
 
   const urls = images.map(modelSourceUrl);
   try {
-    const { result } = await meshy(`/${endpoint}`, {
+    const { id } = await meshy(`/${endpoint}`, {
       ...(urls.length === 1 ? { image_url: urls[0] } : { image_urls: urls }),
       ...MODEL_OPTIONS,
     });
-    if (!nonEmpty(result)) throw new Error('Meshy returned no task id');
-    await prisma.modelJob.update({ where: { productId }, data: { taskId: result } });
+    if (!nonEmpty(id)) throw new Error('Meshy returned no task id');
+    await prisma.modelJob.update({ where: { productId }, data: { taskId: id } });
   } catch (err) {
     console.error('[3d] submission failed:', err.message);
     const error = err.status ? err.message

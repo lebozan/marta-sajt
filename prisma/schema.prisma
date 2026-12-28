@@ -29,7 +29,6 @@ model Product {
 model ModelJob {
   productId String   @id
   product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
-  endpoint  String
   taskId    String?
   status    String
   progress  Int      @default(0)
