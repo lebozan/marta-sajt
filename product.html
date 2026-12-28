@@ -47,8 +47,14 @@
 
   <div class="product-detail">
 
-    <div class="product-images" id="productImages">
-      <img src="https://placehold.co/800x1000/e8e8e8/aaaaaa?text=." alt="Loading..." />
+    <div class="product-gallery">
+      <button class="model-toggle" id="modelToggle" type="button" aria-expanded="false" aria-controls="modelStage" hidden>View in 3D</button>
+      <div class="model-stage" id="modelStage" hidden>
+        <p class="model-note" id="modelNote" role="status"></p>
+      </div>
+      <div class="product-images" id="productImages">
+        <img src="https://placehold.co/800x1000/e8e8e8/aaaaaa?text=." alt="Loading..." />
+      </div>
     </div>
 
     <aside class="product-panel">
@@ -324,6 +330,45 @@
       document.getElementById('sizeSection').hidden = false;
     }
 
+    // The model is generated from photos, so say so: shoppers should judge the
+    // garment by the pictures. Nothing 3D is downloaded until they ask for it.
+    const MODEL_NOTE = 'Computer-generated from photos. Details may differ from the real garment.';
+
+    function setupModel(url, name) {
+      const toggle = document.getElementById('modelToggle');
+      const stage  = document.getElementById('modelStage');
+      const note   = document.getElementById('modelNote');
+      const photos = document.getElementById('productImages');
+      let viewer = null;
+
+      function show(open) {
+        stage.hidden  = !open;
+        photos.hidden = open;
+        toggle.textContent = open ? 'View photos' : 'View in 3D';
+        toggle.setAttribute('aria-expanded', String(open));
+      }
+
+      function fail() {
+        if (viewer) viewer.remove();
+        viewer = null;
+        show(false);
+        showToast('3D view is unavailable right now');
+      }
+
+      toggle.hidden = false;
+      toggle.addEventListener('click', async () => {
+        const open = stage.hidden;
+        show(open);
+        if (!open || viewer) return;
+        note.textContent = 'Loading 3D view…';
+        viewer = createModelViewer(url, `3D view of ${name}`);
+        viewer.addEventListener('load', () => { note.textContent = MODEL_NOTE; });
+        viewer.addEventListener('error', fail);
+        stage.prepend(viewer);
+        try { await loadModelViewer(); } catch { fail(); }
+      });
+    }
+
     async function init() {
       // Kick off the config fetch up front so the cart button can reveal
       // as early as possible when payments are enabled.
@@ -346,6 +391,7 @@
           document.getElementById('productImages').innerHTML = imgs
             .map((url, i) => `<img src="${cloudinaryUrl(url, 1200)}" srcset="${cloudinarySrcset(url, [400, 600, 800, 1200, 1600])}" sizes="(max-width: 900px) 100vw, 50vw" alt="${data.name}" ${i === 0 ? 'fetchpriority="high"' : 'loading="lazy"'} />`)
             .join('');
+          if (data.modelUrl) setupModel(data.modelUrl, data.name);
           renderColors(data.colors);
           renderSizes(data.sizes);
         }

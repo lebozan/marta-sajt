@@ -220,6 +220,15 @@
     .size-chip:hover:not(.selected) { border-color: #c9607a; }
     .size-chip.selected { border-color: #c9607a; background: #c9607a; color: #fff; }
 
+    .model-hint { font-size: 12px; color: #888; line-height: 1.5; margin-bottom: 12px; }
+    .model-picks { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    .model-pick { position: relative; cursor: pointer; }
+    .model-pick img { display: block; width: 64px; height: 80px; object-fit: cover; border: 1px solid #e5e5e5; }
+    .model-pick input { position: absolute; top: 5px; left: 5px; width: 16px; height: 16px; accent-color: #c9607a; }
+    .model-pick:has(input:checked) img { outline: 2px solid #c9607a; }
+    .model-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    #modelPreview model-viewer { display: block; width: 100%; height: 420px; background: #fdf6f8; margin: 12px 0; }
+
     .inquiry-row { padding: 14px; border: 1px solid #e5e5e5; margin-bottom: 8px; }
     .inquiry-row-header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 6px; }
     .inquiry-contact { font-size: 13px; font-weight: 500; }
@@ -357,6 +366,23 @@
       </div>
       <button class="btn" id="saveEditBtn">Save Changes</button>
       <div class="status" id="editStatus"></div>
+
+      <div style="border-top:1px solid #e5e5e5;margin-top:28px;padding-top:24px;">
+        <h2>3D Model</h2>
+        <p class="model-hint">
+          Pick 1 to 4 saved photos of the same dress, ideally front, side and back on a plain background. The first one picked in the list must show the front.
+          Use photos without a person wearing it, or the person becomes part of the model.
+          The photos are sent to Meshy, and each generation uses Meshy credits. Save the product first to use newly added photos.
+        </p>
+        <div class="model-picks" id="modelPicks"></div>
+        <div id="modelPreview"></div>
+        <div class="model-actions">
+          <button class="btn" id="modelGenerateBtn">Generate 3D Model</button>
+          <button class="btn btn-outline" id="modelResumeBtn" style="display:none;">Retry saving (no new credits)</button>
+          <button class="btn btn-outline" id="modelPublishBtn" style="display:none;"></button>
+        </div>
+        <div class="status" id="modelStatus"></div>
+      </div>
     </div>
 
     <!-- Wishlist inquiries -->
@@ -413,6 +439,7 @@
     </div>
   </div>
 
+  <script src="store.js"></script>
   <script src="colors.js"></script>
   <script src="sizes.js"></script>
   <script>
@@ -730,6 +757,7 @@
       editSizes.set(product.sizes);
       document.getElementById('editStatus').style.display = 'none';
       renderEditImages();
+      openModelPanel(product);
       const card = document.getElementById('editCard');
       card.style.display = 'block';
       card.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -738,6 +766,133 @@
     document.getElementById('editCancelBtn').addEventListener('click', () => {
       document.getElementById('editCard').style.display = 'none';
       editingId = null;
+    });
+
+    // ── 3D model ──
+    // Generation runs on the server, so closing the form or the tab is safe;
+    // this panel only polls for progress while it is open.
+
+    const MODEL_MAX_IMAGES = 4;
+    const modelPicks    = document.getElementById('modelPicks');
+    const modelPreview  = document.getElementById('modelPreview');
+    const modelStatus   = document.getElementById('modelStatus');
+    const modelGenBtn   = document.getElementById('modelGenerateBtn');
+    const modelResBtn   = document.getElementById('modelResumeBtn');
+    const modelPubBtn   = document.getElementById('modelPublishBtn');
+    let modelProduct = null;
+    let modelJob     = null;
+    let modelTimer   = null;
+
+    function openModelPanel(product) {
+      modelProduct = product;
+      modelJob     = null;
+      const images = product.images && product.images.length ? product.images : [product.image];
+      modelPicks.innerHTML = '';
+      images.forEach((url, i) => {
+        const label = document.createElement('label');
+        label.className = 'model-pick';
+        const img = document.createElement('img');
+        img.src = cloudinaryUrl(url, 160);
+        img.alt = `Photo ${i + 1}`;
+        const box = document.createElement('input');
+        box.type    = 'checkbox';
+        box.value   = url;
+        box.checked = i === 0;
+        label.append(img, box);
+        modelPicks.append(label);
+      });
+      modelPreview.innerHTML = '';
+      modelGenBtn.disabled = true;
+      modelResBtn.style.display = modelPubBtn.style.display = modelStatus.style.display = 'none';
+      refreshModel();
+    }
+
+    modelPicks.addEventListener('change', e => {
+      if (modelPicks.querySelectorAll('input:checked').length > MODEL_MAX_IMAGES) {
+        e.target.checked = false;
+        showStatus(modelStatus, `Pick at most ${MODEL_MAX_IMAGES} photos.`, true);
+      }
+    });
+
+    async function refreshModel() {
+      clearTimeout(modelTimer);
+      const product = modelProduct;
+      const isOpen  = () => editingId === product.id && modelProduct === product;
+      let data;
+      try {
+        const r = await fetch(`/api/products/${product.id}/model`);
+        if (r.status === 401) return;
+        data = await r.json();
+        if (!r.ok) throw new Error(data.error);
+      } catch {
+        if (isOpen()) modelTimer = setTimeout(refreshModel, 5000);
+        return;
+      }
+      if (!isOpen()) return;
+
+      modelJob = data.job;
+      const pending = modelJob?.status === 'pending';
+      modelGenBtn.disabled      = !data.enabled || pending;
+      modelGenBtn.textContent   = modelJob?.modelUrl ? 'Generate Again' : 'Generate 3D Model';
+      modelResBtn.style.display = modelJob?.resumable ? '' : 'none';
+      renderModelPreview();
+
+      if (!data.enabled)                       showStatus(modelStatus, 'Set MESHY_API_KEY on the server to enable 3D generation.', true);
+      else if (pending)                        showStatus(modelStatus, `Generating… ${modelJob.progress}%. This takes a few minutes; you can close this page.`);
+      else if (modelJob?.status === 'failed')  showStatus(modelStatus, modelJob.error, true);
+      else                                     modelStatus.style.display = 'none';
+      if (pending) modelTimer = setTimeout(refreshModel, 5000);
+    }
+
+    function renderModelPreview() {
+      const url = modelJob?.modelUrl;
+      modelPubBtn.style.display = url ? '' : 'none';
+      if (!url) { modelPreview.innerHTML = ''; return; }
+      modelPubBtn.textContent = modelProduct.modelUrl === url ? 'Hide from Product Page'
+        : modelProduct.modelUrl ? 'Publish This Version' : 'Show on Product Page';
+      if (modelPreview.firstChild?.getAttribute('src') === url) return;
+      modelPreview.replaceChildren(createModelViewer(url, `3D preview of ${modelProduct.name}`));
+      loadModelViewer().catch(err => showStatus(modelStatus, err.message, true));
+    }
+
+    async function sendModelRequest(method, body) {
+      const product = modelProduct;
+      const r = await fetch(`/api/products/${product.id}/model`, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body:    JSON.stringify(body),
+      });
+      const data = await r.json().catch(() => ({}));
+      return { product, data, error: r.ok ? null : (data.error || 'Request failed') };
+    }
+
+    async function startModel(body) {
+      modelGenBtn.disabled = true;
+      modelResBtn.style.display = 'none';
+      showStatus(modelStatus, 'Starting…');
+      const { product, error } = await sendModelRequest('POST', body);
+      if (modelProduct !== product) return;
+      await refreshModel();
+      if (error && modelProduct === product) showStatus(modelStatus, error, true);
+    }
+
+    modelGenBtn.addEventListener('click', () => {
+      const images = [...modelPicks.querySelectorAll('input:checked')].map(b => b.value);
+      if (!images.length) return showStatus(modelStatus, 'Pick at least one photo.', true);
+      if (modelJob?.modelUrl && !confirm('Generate again? This uses more Meshy credits and replaces the current draft.')) return;
+      startModel({ images });
+    });
+
+    modelResBtn.addEventListener('click', () => startModel({ resume: true }));
+
+    modelPubBtn.addEventListener('click', async () => {
+      const published = modelProduct.modelUrl !== modelJob.modelUrl;
+      const { product, data, error } = await sendModelRequest('PATCH', { published });
+      if (error) return showStatus(modelStatus, error, true);
+      product.modelUrl = data.modelUrl;
+      if (modelProduct !== product) return;
+      renderModelPreview();
+      showStatus(modelStatus, published ? 'Now visible on the product page.' : 'Hidden from the product page.');
     });
 
     document.getElementById('editImageList').addEventListener('click', e => {
