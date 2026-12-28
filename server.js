@@ -10,6 +10,9 @@ const { randomUUID, timingSafeEqual } = require('crypto');
 const app              = express();
 const prisma           = new PrismaClient();
 const upload           = multer({ storage: multer.memoryStorage() });
+// Only this folder is served. Never point express.static at the project root:
+// that publishes the server source, schema and dependencies.
+const PUBLIC_DIR       = path.join(__dirname, 'public');
 const PORT             = process.env.PORT || 3000;
 const PAYMENTS_ENABLED = process.env.ENABLE_PAYMENTS === 'true';
 const ADMIN_PASSWORD   = process.env.ADMIN_PASSWORD || '';
@@ -856,7 +859,7 @@ function buildMeta({ title, desc, url, image, type = 'website', jsonLd = null })
 // and social previews see product data rather than the static template.
 app.get('/product.html', async (req, res, next) => {
   try {
-    const html = fs.readFileSync(path.join(__dirname, 'product.html'), 'utf8');
+    const html = fs.readFileSync(path.join(PUBLIC_DIR, 'product.html'), 'utf8');
     let meta;
     const id = req.query.id;
     if (id) {
@@ -928,7 +931,7 @@ ${urls.join('\n')}
   } catch (err) { next(err); }
 });
 
-app.use(express.static(path.join(__dirname)));
+app.use(express.static(PUBLIC_DIR));
 
 app.use((err, req, res, next) => {
   if (err.type === 'entity.parse.failed') {
