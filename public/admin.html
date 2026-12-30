@@ -221,11 +221,12 @@
     .size-chip.selected { border-color: #c9607a; background: #c9607a; color: #fff; }
 
     .model-hint { font-size: 12px; color: #888; line-height: 1.5; margin-bottom: 12px; }
-    .model-picks { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-    .model-pick { position: relative; cursor: pointer; }
-    .model-pick img { display: block; width: 64px; height: 80px; object-fit: cover; border: 1px solid #e5e5e5; }
-    .model-pick input { position: absolute; top: 5px; left: 5px; width: 16px; height: 16px; accent-color: #c9607a; }
-    .model-pick:has(input:checked) img { outline: 2px solid #c9607a; }
+    .model-picks { display: grid; grid-template-columns: repeat(auto-fit,minmax(155px,1fr)); gap: 12px; margin-bottom: 16px; }
+    .model-picks div { min-width: 0; font-size: 12px; font-weight: 500; }
+    .model-picks img { display: block; width: 100%; height: 116px; object-fit: contain; background: #fdf6f8; margin-bottom: 8px; }
+    .model-picks input, .model-picks select { margin-top: 6px; }
+    .model-picks input[hidden] { display: none; }
+    #modelDownload { align-self: center; color: #994057; font-size: 13px; }
     .model-actions { display: flex; flex-wrap: wrap; gap: 8px; }
     #modelPreview model-viewer { display: block; width: 100%; height: 420px; background: #fdf6f8; margin: 12px 0; }
 
@@ -370,15 +371,15 @@
       <div style="border-top:1px solid #e5e5e5;margin-top:28px;padding-top:24px;">
         <h2>3D Model</h2>
         <p class="model-hint">
-          Pick 1 to 4 saved photos of the same dress, ideally front, side and back on a plain background. The first one picked in the list must show the front.
-          Use photos without a person wearing it, or the person becomes part of the model.
-          The photos are sent to Meshy, and each generation uses Meshy credits. Save the product first to use newly added photos.
+          Choose a saved photo or select From device to send a photo directly to this server.
+          Show the entire dress without a person or hanger, with space around it on a plain contrasting or transparent background.
+          The preview estimates the shape from the outline. Add a back view for the rear fabric and a side view for depth.
         </p>
         <div class="model-picks" id="modelPicks"></div>
         <div id="modelPreview"></div>
         <div class="model-actions">
           <button class="btn" id="modelGenerateBtn">Generate 3D Model</button>
-          <button class="btn btn-outline" id="modelResumeBtn" style="display:none;">Retry saving (no new credits)</button>
+          <a id="modelDownload" download="dress.glb" style="display:none;">Download GLB</a>
           <button class="btn btn-outline" id="modelPublishBtn" style="display:none;"></button>
         </div>
         <div class="status" id="modelStatus"></div>
@@ -769,131 +770,125 @@
     });
 
     // ── 3D model ──
-    // Generation runs on the server, so closing the form or the tab is safe;
-    // this panel only polls for progress while it is open.
+    const modelPicks = document.getElementById('modelPicks');
+    const modelPreview = document.getElementById('modelPreview');
+    const modelStatus = document.getElementById('modelStatus');
+    const modelGenBtn = document.getElementById('modelGenerateBtn');
+    const modelPubBtn = document.getElementById('modelPublishBtn');
+    const modelDownload = document.getElementById('modelDownload');
+    let modelProduct, modelJob;
 
-    const MODEL_MAX_IMAGES = 4;
-    const modelPicks    = document.getElementById('modelPicks');
-    const modelPreview  = document.getElementById('modelPreview');
-    const modelStatus   = document.getElementById('modelStatus');
-    const modelGenBtn   = document.getElementById('modelGenerateBtn');
-    const modelResBtn   = document.getElementById('modelResumeBtn');
-    const modelPubBtn   = document.getElementById('modelPublishBtn');
-    let modelProduct = null;
-    let modelJob     = null;
-    let modelTimer   = null;
-
-    function openModelPanel(product) {
-      modelProduct = product;
-      modelJob     = null;
-      const images = product.images && product.images.length ? product.images : [product.image];
-      modelPicks.innerHTML = '';
-      images.forEach((url, i) => {
-        const label = document.createElement('label');
-        label.className = 'model-pick';
-        const img = document.createElement('img');
-        img.src = cloudinaryUrl(url, 160);
-        img.alt = `Photo ${i + 1}`;
-        const box = document.createElement('input');
-        box.type    = 'checkbox';
-        box.value   = url;
-        box.checked = i === 0;
-        label.append(img, box);
-        modelPicks.append(label);
-      });
-      modelPreview.innerHTML = '';
-      modelGenBtn.disabled = true;
-      modelResBtn.style.display = modelPubBtn.style.display = modelStatus.style.display = 'none';
-      refreshModel();
+    function photoPicker(angle, images) {
+      const group = document.createElement('div');
+      const select = document.createElement('select');
+      select.name = angle;
+      select.setAttribute('aria-label', angle + ' photo');
+      select.add(new Option(angle === 'front' ? 'Choose photo' : 'Estimate from front', ''));
+      images.forEach((url, i) => select.add(new Option('Saved photo ' + (i + 1), url)));
+      select.add(new Option('From device…', 'file'));
+      if (angle === 'front' && images.length) select.selectedIndex = 1;
+      const file = document.createElement('input');
+      file.type = 'file';
+      file.accept = 'image/png,image/jpeg,image/webp';
+      file.setAttribute('aria-label', angle + ' file');
+      const img = document.createElement('img');
+      img.alt = '';
+      function update() {
+        file.hidden = select.value !== 'file';
+        img.removeAttribute('src');
+        if (file.hidden && select.value) img.src = cloudinaryUrl(select.value, 160);
+        if (!file.hidden && file.files[0]) {
+          const url = URL.createObjectURL(file.files[0]);
+          img.onload = img.onerror = () => URL.revokeObjectURL(url);
+          img.src = url;
+        }
+      }
+      select.onchange = file.onchange = update;
+      update();
+      group.append(img, angle === 'front' ? 'Front' : angle === 'back' ? 'Back (optional)' : 'Side (optional)', select, file);
+      return group;
     }
 
-    modelPicks.addEventListener('change', e => {
-      if (modelPicks.querySelectorAll('input:checked').length > MODEL_MAX_IMAGES) {
-        e.target.checked = false;
-        showStatus(modelStatus, `Pick at most ${MODEL_MAX_IMAGES} photos.`, true);
-      }
-    });
-
-    async function refreshModel() {
-      clearTimeout(modelTimer);
-      const product = modelProduct;
-      const isOpen  = () => editingId === product.id && modelProduct === product;
-      let data;
-      try {
-        const r = await fetch(`/api/products/${product.id}/model`);
-        if (r.status === 401) return;
-        data = await r.json();
-        if (!r.ok) throw new Error(data.error);
-      } catch {
-        if (isOpen()) modelTimer = setTimeout(refreshModel, 5000);
-        return;
-      }
-      if (!isOpen()) return;
-
-      modelJob = data.job;
-      const pending = modelJob?.status === 'pending';
-      modelGenBtn.disabled      = !data.enabled || pending;
-      modelGenBtn.textContent   = modelJob?.modelUrl ? 'Generate Again' : 'Generate 3D Model';
-      modelResBtn.style.display = modelJob?.resumable ? '' : 'none';
+    async function openModelPanel(product) {
+      modelProduct = product;
+      modelJob = null;
+      const images = product.images?.length ? product.images : [product.image];
+      modelPicks.replaceChildren(...['front', 'back', 'side'].map(angle => photoPicker(angle, images)));
+      modelStatus.style.display = 'none';
+      setModelBusy(true);
       renderModelPreview();
+      await modelRequest('GET');
+    }
 
-      if (!data.enabled)                       showStatus(modelStatus, 'Set MESHY_API_KEY on the server to enable 3D generation.', true);
-      else if (pending)                        showStatus(modelStatus, `Generating… ${modelJob.progress}%. This takes a few minutes; you can close this page.`);
-      else if (modelJob?.status === 'failed')  showStatus(modelStatus, modelJob.error, true);
-      else                                     modelStatus.style.display = 'none';
-      if (pending) modelTimer = setTimeout(refreshModel, 5000);
+    function setModelBusy(busy) {
+      modelGenBtn.disabled = modelPubBtn.disabled = busy;
+      modelPicks.querySelectorAll('input, select').forEach(el => el.disabled = busy);
     }
 
     function renderModelPreview() {
       const url = modelJob?.modelUrl;
-      modelPubBtn.style.display = url ? '' : 'none';
-      if (!url) { modelPreview.innerHTML = ''; return; }
+      modelGenBtn.textContent = url ? 'Generate Again' : 'Generate 3D Model';
+      modelPubBtn.style.display = modelDownload.style.display = url ? '' : 'none';
+      if (!url) { modelPreview.replaceChildren(); return; }
+      modelDownload.href = url;
       modelPubBtn.textContent = modelProduct.modelUrl === url ? 'Hide from Product Page'
         : modelProduct.modelUrl ? 'Publish This Version' : 'Show on Product Page';
       if (modelPreview.firstChild?.getAttribute('src') === url) return;
-      modelPreview.replaceChildren(createModelViewer(url, `3D preview of ${modelProduct.name}`));
+      modelPreview.replaceChildren(createModelViewer(url, '3D preview of ' + modelProduct.name));
       loadModelViewer().catch(err => showStatus(modelStatus, err.message, true));
     }
 
-    async function sendModelRequest(method, body) {
+    async function modelPhotos() {
+      const body = new FormData();
+      for (const group of [...modelPicks.children]) {
+        const { name, value } = group.querySelector('select');
+        if (!value && name !== 'front') continue;
+        let photo = group.querySelector('input').files[0];
+        if (value && value !== 'file') {
+          const response = await fetch(value).catch(() => null);
+          if (!response?.ok) throw Error('Cannot read saved ' + name + ' photo. Choose it from your device.');
+          photo = await response.blob();
+        }
+        if (!value || !photo) throw Error('Choose a ' + name + ' photo.');
+        if (photo.size > 12 * 1024 * 1024) throw Error('Each photo must be under 12 MB.');
+        body.append(name, photo, name);
+      }
+      return body;
+    }
+
+    async function modelRequest(method) {
       const product = modelProduct;
-      const r = await fetch(`/api/products/${product.id}/model`, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify(body),
-      });
-      const data = await r.json().catch(() => ({}));
-      return { product, data, error: r.ok ? null : (data.error || 'Request failed') };
+      setModelBusy(true);
+      try {
+        const options = { method };
+        if (method === 'POST') {
+          showStatus(modelStatus, 'Building your draft… Keep this tab open.');
+          options.body = await modelPhotos();
+        } else if (method === 'PATCH') {
+          options.headers = { 'Content-Type': 'application/json' };
+          options.body = JSON.stringify({ published: product.modelUrl !== modelJob.modelUrl, modelUrl: modelJob.modelUrl });
+        }
+        const response = await fetch('/api/products/' + product.id + '/model', options);
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw Error(data.error || 'Unable to load or save the model.');
+        if (modelProduct !== product) return;
+        if (method === 'PATCH') product.modelUrl = data.modelUrl;
+        else modelJob = data.job;
+        modelStatus.style.display = 'none';
+        if (method === 'PATCH') showStatus(modelStatus, data.modelUrl ? 'Now visible on the product page.' : 'Hidden from the product page.');
+        if (method === 'POST') showStatus(modelStatus, 'Draft saved. Rotate it to check the shape before publishing.');
+        renderModelPreview();
+      } catch (err) {
+        if (modelProduct === product) showStatus(modelStatus, err.message, true);
+      } finally {
+        if (modelProduct === product) setModelBusy(false);
+      }
     }
 
-    async function startModel(body) {
-      modelGenBtn.disabled = true;
-      modelResBtn.style.display = 'none';
-      showStatus(modelStatus, 'Starting…');
-      const { product, error } = await sendModelRequest('POST', body);
-      if (modelProduct !== product) return;
-      await refreshModel();
-      if (error && modelProduct === product) showStatus(modelStatus, error, true);
-    }
-
-    modelGenBtn.addEventListener('click', () => {
-      const images = [...modelPicks.querySelectorAll('input:checked')].map(b => b.value);
-      if (!images.length) return showStatus(modelStatus, 'Pick at least one photo.', true);
-      if (modelJob?.modelUrl && !confirm('Generate again? This uses more Meshy credits and replaces the current draft.')) return;
-      startModel({ images });
-    });
-
-    modelResBtn.addEventListener('click', () => startModel({ resume: true }));
-
-    modelPubBtn.addEventListener('click', async () => {
-      const published = modelProduct.modelUrl !== modelJob.modelUrl;
-      const { product, data, error } = await sendModelRequest('PATCH', { published });
-      if (error) return showStatus(modelStatus, error, true);
-      product.modelUrl = data.modelUrl;
-      if (modelProduct !== product) return;
-      renderModelPreview();
-      showStatus(modelStatus, published ? 'Now visible on the product page.' : 'Hidden from the product page.');
-    });
+    modelGenBtn.onclick = () => {
+      if (!modelJob?.modelUrl || confirm('Replace the draft? The published version stays live until you publish again.')) modelRequest('POST');
+    };
+    modelPubBtn.onclick = () => modelRequest('PATCH');
 
     document.getElementById('editImageList').addEventListener('click', e => {
       if (!e.target.classList.contains('img-remove-btn')) return;

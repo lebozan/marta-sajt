@@ -24,7 +24,7 @@ function loadModelViewer() {
   modelViewerPromise = modelViewerPromise || new Promise((resolve, reject) => {
     const s = document.createElement('script');
     s.type = 'module';
-    s.src  = 'https://ajax.googleapis.com/ajax/libs/model-viewer/4.0.0/model-viewer.min.js';
+    s.src  = '/vendor/model-viewer.min.js';
     s.onload  = resolve;
     s.onerror = () => { modelViewerPromise = null; s.remove(); reject(new Error('3D viewer failed to load')); };
     document.head.appendChild(s);
