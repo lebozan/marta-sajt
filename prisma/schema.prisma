@@ -20,6 +20,7 @@ model Product {
   active      Boolean  @default(true)
   modelUrl    String?
   modelJob    ModelJob?
+  dressModels DressModel[]
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 }
@@ -105,4 +106,14 @@ model OrderItem {
   quantity Int
   color    String
   size     String
+}
+
+// Keep separate versions while a new draft is under review.
+model DressModel {
+  id        String  @id
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  glb       Bytes
+
+  @@index([productId])
 }
